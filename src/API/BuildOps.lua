@@ -390,11 +390,36 @@ function M.close_build()
   return nil, 'main:SetMode not available'
 end
 
+-- True when the open build has changes PoB hasn't saved. Mirrors Build:OnFrame's
+-- `self.unsaved = self.modFlag or <tab>.modFlag ...`, evaluated now rather than read
+-- from build.unsaved, which is only refreshed on the next frame.
+function M.build_has_unsaved_changes()
+  if not build then return false end
+  if build.unsaved or build.modFlag then return true end
+  for _, tab in ipairs({ 'notesTab', 'partyTab', 'configTab', 'treeTab', 'skillsTab', 'itemsTab', 'calcsTab' }) do
+    if build[tab] and build[tab].modFlag then return true end
+  end
+  if build.spec and build.spec.modFlag then return true end
+  return false
+end
+
 -- Open an existing build XML into PoB's GUI (TCP mode: makes it the active build).
 -- Pass xml=nil (or omit) to create a brand-new empty build using PoB's own defaults.
+-- Refuses when the open build has unsaved changes, because switching discards them
+-- without PoB's usual "save changes?" prompt. params.force = true skips the check
+-- (restore_snapshot uses it when reloading the same build it just restored).
+-- params.fromFile = true (with a path): the XML is that file's content, so let PoB
+-- load the file itself. PoB marks a build opened from XML text as modified
+-- (Build:Init sets modFlag for imports), which would make every build the API opens
+-- look unsaved; a file load opens it clean, as PoB's own build list does.
 function M.open_build_xml(params)
   if not _G.main or not main.SetMode then
     return nil, 'main:SetMode not available (headless mode?)'
+  end
+  if not (type(params) == 'table' and params.force == true) and M.build_has_unsaved_changes() then
+    local openName = (build and build.buildName) or 'the open build'
+    return nil, 'UNSAVED_CHANGES: "' .. tostring(openName) .. '" has unsaved changes in PoB, and opening another build '
+      .. 'would discard them. Save it first (Ctrl+S in PoB, or lua_save_build), or ask the user before discarding.'
   end
   local path = (type(params) == 'table' and params.path) or ''
   local xml  = (type(params) == 'table' and type(params.xml) == 'string') and params.xml or nil
@@ -406,7 +431,9 @@ function M.open_build_xml(params)
   -- dbFileName = false → new/unsaved build (matches how PoB itself creates new builds)
   -- dbFileName = path  → loading from file
   local buildName = (type(params) == 'table' and params.name) or 'New Build'
-  if xml then
+  if xml and path ~= '' and params.fromFile == true then
+    main:SetMode('BUILD', path, buildName)
+  elseif xml then
     if path ~= '' then
       main:SetMode('BUILD', path, buildName, xml)
     else
@@ -522,6 +549,9 @@ function M.get_build_info()
     className = className,
     ascendClassName = ascendClassName,
     treeVersion = (spec and spec.treeVersion) or nil,  -- not build.targetVersion: that is the game version ("3_0")
+    -- File the open build was loaded from / saves to (false/nil for a never-saved build).
+    path = (type(build.dbFileName) == 'string' and build.dbFileName ~= '') and build.dbFileName or nil,
+    unsaved = M.build_has_unsaved_changes(),
   }
   return info
 end
