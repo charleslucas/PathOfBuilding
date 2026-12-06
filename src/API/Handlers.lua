@@ -913,8 +913,16 @@ handlers.import_items_skills = function(params)
   }
 end
 
+handlers.get_warnings = function()
+  local res, err = BuildOps.get_warnings()
+  if not res then return { ok = false, error = err or 'failed' } end
+  return { ok = true, warnings = res.warnings, count = res.count }
+end
+
 -- After a failed headless load, build-reading actions refuse until the next good
 -- load or new_build (they would otherwise answer from the previous build).
+-- Every handler must be defined ABOVE this loop or it escapes the guard
+-- (get_warnings used to be defined below it).
 local LOAD_INDEPENDENT = {
   ping = true, version = true, new_build = true, load_build_xml = true, quit = true,
 }
@@ -931,11 +939,6 @@ if HEADLESS then
   end
 end
 
-handlers.get_warnings = function()
-  local res, err = BuildOps.get_warnings()
-  if not res then return { ok = false, error = err or 'failed' } end
-  return { ok = true, warnings = res.warnings, count = res.count }
-end
 
 return {
   handlers = handlers,

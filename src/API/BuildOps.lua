@@ -1165,6 +1165,12 @@ function M.add_item_text(params)
   end
 
   -- Use pcall to safely handle item creation
+  -- An unknown slot used to be skipped silently: the item was added unequipped
+  -- and the call reported success. Check it before changing anything.
+  if params.slotName ~= nil and not build.itemsTab.slots[tostring(params.slotName)] then
+    return nil, 'slot not found: ' .. tostring(params.slotName)
+  end
+
   local ok, item = pcall(construct, 'Item', params.text)
   if not ok then return nil, 'invalid item text: ' .. tostring(item) end
   if not item or not item.baseName then return nil, 'failed to parse item' end
