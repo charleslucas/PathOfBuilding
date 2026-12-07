@@ -3693,4 +3693,195 @@ function M.get_warnings()
   return { warnings = out, count = #out }
 end
 
+-- ============================================================
+-- batch_modify: up to 25 changes applied all-or-nothing
+-- ============================================================
+-- Ported from upstream ianderse/pob-mcp #58 (9f7b382). Every change is validated
+-- before anything is touched, the build is snapshotted with SaveDB, and the first
+-- change that fails (or raises) restores the snapshot.
+--
+-- Rollback differs by mode. Headless: loadBuildFromXML reloads synchronously and
+-- the restored stats are checked here. GUI (TCP): PoB switches builds on its next
+-- frame, so the reload can only be started here; the result says so and carries
+-- the pre-batch stats for the caller to verify once the reload has happened.
+local MAX_BATCH_CHANGES = 25
+
+local function finiteNumbers(tbl)
+  local out = {}
+  for k, v in pairs(tbl or {}) do
+    if type(k) == 'string' and type(v) == 'number' and v == v and v ~= math.huge and v ~= -math.huge then
+      out[k] = v
+    end
+  end
+  return out
+end
+
+-- Reject a malformed change before the build is touched.
+local function validateBatchChange(change)
+  if type(change) ~= 'table' then return 'change must be an object' end
+  local ctype = change.type
+  if ctype == 'equip_item' then
+    if type(change.item_text) ~= 'string' or #change.item_text == 0 then return 'equip_item needs item_text' end
+    if #change.item_text > MAX_ITEM_TEXT_LENGTH then
+      return string.format('item_text too long (max %d bytes)', MAX_ITEM_TEXT_LENGTH)
+    end
+    if type(change.slot) ~= 'string' or change.slot == '' then return 'equip_item needs slot (an exact PoB slot name such as "Body Armour")' end
+    if not (build.itemsTab and build.itemsTab.slots and build.itemsTab.slots[change.slot]) then
+      return 'unknown slot: ' .. change.slot
+    end
+  elseif ctype == 'set_config' then
+    if type(change.config) ~= 'table' or next(change.config) == nil then return 'set_config needs a non-empty config object' end
+  elseif ctype == 'set_tree' then
+    if type(change.nodes) ~= 'table' then return 'set_tree needs a nodes array' end
+  elseif ctype == 'update_tree_delta' then
+    if type(change.addNodes) ~= 'table' and type(change.removeNodes) ~= 'table' then
+      return 'update_tree_delta needs addNodes and/or removeNodes'
+    end
+  elseif ctype == 'set_flask_active' then
+    local idx = tonumber(change.index)
+    if not idx or idx < 1 or idx > NUM_FLASK_SLOTS or type(change.active) ~= 'boolean' then
+      return string.format('set_flask_active needs index 1-%d and a boolean active', NUM_FLASK_SLOTS)
+    end
+  elseif ctype == 'set_level' then
+    local lvl = tonumber(change.level)
+    if not lvl or lvl < MIN_PLAYER_LEVEL or lvl > MAX_PLAYER_LEVEL then
+      return string.format('set_level needs level %d-%d', MIN_PLAYER_LEVEL, MAX_PLAYER_LEVEL)
+    end
+  else
+    return 'unknown change type: ' .. tostring(ctype)
+  end
+  return nil
+end
+
+-- true on success, or false plus a reason. A partial application counts as failure.
+local function applyBatchChange(change)
+  local ctype = change.type
+  local res, err
+  if ctype == 'equip_item' then
+    res, err = M.add_item_text({ text = change.item_text, slotName = change.slot })
+  elseif ctype == 'set_config' then
+    local cfg = {}
+    for k, v in pairs(change.config) do cfg[k] = v end
+    res, err = M.set_config(cfg)
+    if res and type(res.rejected) == 'table' and next(res.rejected) ~= nil then
+      local parts = {}
+      for key, why in pairs(res.rejected) do table.insert(parts, tostring(key) .. ': ' .. tostring(why)) end
+      table.sort(parts)
+      return false, 'config rejected (' .. table.concat(parts, '; ') .. ')'
+    end
+  elseif ctype == 'set_tree' then
+    res, err = M.set_tree(change)
+    if res then
+      -- set_tree reports no dropped nodes; check every requested node landed.
+      local missing = {}
+      for _, id in ipairs(change.nodes) do
+        local n = tonumber(id)
+        if n and not (build.spec.allocNodes and build.spec.allocNodes[n]) then table.insert(missing, tostring(n)) end
+      end
+      if #missing > 0 then
+        return false, 'nodes not allocated (disconnected or invalid): ' .. table.concat(missing, ', ')
+      end
+    end
+  elseif ctype == 'update_tree_delta' then
+    res, err = M.update_tree_delta(change)
+    if res and res.droppedNodes and #res.droppedNodes > 0 then
+      local ids = {}
+      for _, id in ipairs(res.droppedNodes) do table.insert(ids, tostring(id)) end
+      return false, 'nodes could not be allocated (disconnected or invalid): ' .. table.concat(ids, ', ')
+    end
+  elseif ctype == 'set_flask_active' then
+    res, err = M.set_flask_active(change)
+  elseif ctype == 'set_level' then
+    res, err = M.set_level(change.level)
+  end
+  if not res then return false, tostring(err or 'operation failed') end
+  return true
+end
+
+-- Returns { applied, delta } on success. On failure returns nil, message, info,
+-- where info.rollback is 'verified' / 'differs' / 'failed' (headless) or
+-- 'pending' (GUI, with info.before = the pre-batch stats to verify against).
+function M.batch_modify(params, hooks)
+  if not build or not build.calcsTab then return nil, 'build not initialized' end
+  if type(params) ~= 'table' or type(params.changes) ~= 'table' or #params.changes == 0 then
+    return nil, 'changes must be a non-empty array'
+  end
+  local changes = params.changes
+  if #changes > MAX_BATCH_CHANGES then
+    return nil, string.format('too many changes (max %d)', MAX_BATCH_CHANGES)
+  end
+  for i, change in ipairs(changes) do
+    local bad = validateBatchChange(change)
+    if bad then return nil, string.format('change %d invalid: %s (nothing was applied)', i, bad) end
+  end
+
+  local headless = type(_G.loadBuildFromXML) == 'function'
+  if not headless and not (_G.main and main.SetMode) then
+    return nil, 'cannot restore a snapshot in this mode, so nothing was applied'
+  end
+
+  local output, err = M.get_main_output()
+  if not output then return nil, err end
+  local before = finiteNumbers(output)
+
+  -- No snapshot, no batch: without one a failure part-way could not be undone.
+  local snapshot = build:SaveDB('batch-rollback')
+  if type(snapshot) ~= 'string' or #snapshot == 0 then
+    return nil, 'cannot snapshot the build, so nothing was applied'
+  end
+  local buildName = build.buildName and tostring(build.buildName) or 'API Build'
+  local dbFileName = (type(build.dbFileName) == 'string') and build.dbFileName or ''
+
+  local function rollback()
+    if not headless then
+      -- Same preparation the open_build_xml handler does before PoB reloads.
+      if hooks and type(hooks.beforeReload) == 'function' then pcall(hooks.beforeReload) end
+      local ok, rerr = M.open_build_xml({ xml = snapshot, name = buildName, path = dbFileName, force = true })
+      if not ok then return 'failed', 'ROLLBACK FAILED, the build is in an unknown state: ' .. tostring(rerr) end
+      return 'pending', 'restoring the pre-batch snapshot (PoB reloads it on its next frame)'
+    end
+    local loaded, loadErr = pcall(_G.loadBuildFromXML, snapshot, buildName)
+    if not loaded then return 'failed', 'ROLLBACK FAILED, the build is in an unknown state: ' .. tostring(loadErr) end
+    if not build or not build.calcsTab then return 'failed', 'ROLLBACK FAILED, the build did not reload' end
+    local restored = M.get_main_output()
+    if not restored then return 'differs', 'rolled back, but stats could not be re-read to verify' end
+    local after = finiteNumbers(restored)
+    local differing = {}
+    for k, v in pairs(before) do
+      if after[k] == nil or math.abs(after[k] - v) > 1e-6 * math.max(1, math.abs(v)) then table.insert(differing, k) end
+    end
+    if #differing > 0 then
+      table.sort(differing)
+      return 'differs', string.format('rolled back, but %d stat(s) differ from before (e.g. %s)', #differing, differing[1])
+    end
+    return 'verified', 'rolled back, restored build verified identical'
+  end
+
+  for i, change in ipairs(changes) do
+    local called, ok, why = pcall(applyBatchChange, change)
+    if not called then ok, why = false, tostring(ok) end
+    if not ok then
+      local state, note = rollback()
+      return nil, string.format('change %d (%s) failed: %s; %s', i, tostring(change.type), tostring(why), note),
+        { rollback = state, before = before }
+    end
+  end
+
+  build.buildFlag = true
+  local afterOutput = M.get_main_output()
+  if not afterOutput then
+    local state, note = rollback()
+    return nil, 'could not read stats after the changes; ' .. note, { rollback = state, before = before }
+  end
+  local after = finiteNumbers(afterOutput)
+  local delta = {}
+  for k, v in pairs(after) do
+    local b = before[k]
+    if b ~= nil and math.abs(v - b) > 1e-6 then
+      delta[k] = { before = b, after = v }
+    end
+  end
+  return { applied = #changes, delta = delta }
+end
+
 return M

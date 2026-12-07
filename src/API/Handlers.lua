@@ -465,6 +465,20 @@ handlers.parse_item = function(params)
   return { ok = true, item = res }
 end
 
+handlers.batch_modify = function(params)
+  local res, err, info = BuildOps.batch_modify(params or {}, { beforeReload = restoreSharedData })
+  if not res then
+    return {
+      ok = false,
+      error = err,
+      rollback = info and info.rollback or nil,
+      -- GUI rollback finishes on PoB's next frame: the caller verifies against these.
+      before = (info and info.rollback == 'pending') and slimCalcOutput(info.before, params and params.fields) or nil,
+    }
+  end
+  return { ok = true, applied = res.applied, delta = res.delta }
+end
+
 handlers.calc_with = function(params)
   params = params or {}
   local out, base, unrecognised = BuildOps.calc_with(params)
